@@ -1,0 +1,631 @@
+// Eight-channel NTC thermistor reader
+//
+// Hardware: Wemos D1 mini v4 (ESP8266), LC Tech ADS1256 module, SH1106 128x64 I2C OLED.
+// Each channel is a divider: VREF (2.5 V, ADR03 pin 6) -> 39k -> AINx -> NTC -> GND,
+// read single-ended against AINCOM. The reading is ratiometric, so VREF drops out:
+//   R_ntc = R_fixed * code / (2^22 - code)
+//
+// Pinout (GPIO numbers):
+//   ADS1256 SCLK  -> GPIO14      SH1106 SDA -> GPIO4
+//   ADS1256 DIN   -> GPIO13      SH1106 SCL -> GPIO5
+//   ADS1256 DOUT  -> GPIO12      SH1106 VCC -> 3V3
+//   ADS1256 CS    -> GPIO15      SH1106 GND -> GND
+//   ADS1256 DRDY  -> GPIO16
+//   ADS1256 PDWN  -> 3V3 (or GPIO2, see PIN_ADS_PDWN)
+//   ADS1256 5V    -> VBUS (5 V)
+//   ADS1256 GND   -> GND
+//
+// Libraries: ESP8266 Arduino core, U8g2.
+// Copy secrets.h.example to secrets.h and fill in your network.
+//
+// HTTP endpoints:
+//   /                web page, refreshes every second
+//   /api/temps       JSON, all channels
+//   /api/temp?ch=N   plain text temperature of channel N (0-7) in C, "nan" if invalid
+//   /api/history     JSON, the last HISTORY_POINTS readings of every channel (for the graph)
+//   /chart.umd.js    Chart.js, served from flash (chart_js.h)
+
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <ESP8266mDNS.h>
+#include <SPI.h>
+#include <Wire.h>
+#include <U8g2lib.h>
+#include <math.h>
+#include "secrets.h"
+#include "chart_js.h"   // gzipped Chart.js, served at /chart.umd.js
+
+// ---------------------------------------------------------------- settings
+
+const char *HOSTNAME = "thermistors";  // also http://thermistors.local
+
+// Static IP. Set USE_STATIC_IP to 0 for DHCP.
+#define USE_STATIC_IP 1
+IPAddress STATIC_IP(192, 168, 8, 50);
+IPAddress STATIC_GATEWAY(192, 168, 8, 1);
+IPAddress STATIC_SUBNET(255, 255, 255, 0);
+IPAddress STATIC_DNS(192, 168, 8, 1);
+
+// Thermistor and divider values. Measure each 39k resistor and enter it for best accuracy.
+const float R_FIXED[8] = {39200, 39300, 39000, 39000, 38800, 38600, 39000, 39100};
+const float NTC_R25 = 10000.0f;  // NTC resistance at 25 C
+const float NTC_BETA = 3950.0f;  // B value from the thermistor's data sheet
+float TEMP_OFFSET_C[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // per-channel calibration offset
+
+// Temperature history for the web page graph: one point every HISTORY_INTERVAL_S seconds.
+// 600 points at 5 s is 50 minutes and uses about 9.6 KB of RAM.
+const uint16_t HISTORY_POINTS = 600;
+const uint16_t HISTORY_INTERVAL_S = 5;
+
+const char *CHANNEL_NAMES[8] = {"AIN0", "AIN1", "RMID", "HPIN",
+                                "CPOUT", "CPIN", "HPOUT", "HTANK"};
+
+// Smoothing: 1.0 = none, smaller = smoother but slower (new = old + a * (raw - old)).
+const float FILTER_ALPHA = 0.8f;
+
+// ADS1256 data rate and oversampling.
+// Each channel takes OVERSAMPLE back-to-back conversions and averages them. Averaging N
+// samples at R SPS spans N/R seconds, which cancels mains hum at every multiple of R/N Hz.
+// Make N/R a multiple of 0.1 s to cancel both 50 and 60 Hz. Scan time is about 8 * N / R.
+//   DRATE         OVERSAMPLE  window   8-channel scan
+//   0x23 10 SPS        1      100 ms   0.8 s   (no oversampling)
+//   0x72 60 SPS        6      100 ms   0.8 s
+//   0x72 60 SPS       12      200 ms   1.6 s   (default)
+//   0x82 100 SPS      20      200 ms   1.6 s
+//   0x92 500 SPS     100      200 ms   1.6 s
+// Other codes: 0x63 50 SPS, 0xA1 1000 SPS. Above about 500 SPS the ESP8266 may miss samples
+// while WiFi is busy; it then just averages over a slightly longer window.
+const uint8_t ADS_DRATE = 0x72;
+const uint16_t OVERSAMPLE = 12;
+
+// ---------------------------------------------------------------- pins
+
+const uint8_t PIN_ADS_CS = 15;
+const uint8_t PIN_ADS_DRDY = 16;
+const int PIN_ADS_PDWN = -1;  // set to 2 if PDWN is wired to GPIO2 instead of 3V3
+const uint8_t PIN_I2C_SDA = 4;
+const uint8_t PIN_I2C_SCL = 5;
+// SCLK GPIO14, MISO GPIO12, MOSI GPIO13 are the fixed hardware SPI pins.
+
+// ---------------------------------------------------------------- ADS1256
+
+enum : uint8_t {
+  REG_STATUS = 0x00, REG_MUX = 0x01, REG_ADCON = 0x02, REG_DRATE = 0x03,
+  CMD_WAKEUP = 0x00, CMD_RDATA = 0x01, CMD_SDATAC = 0x0F, CMD_RREG = 0x10,
+  CMD_WREG = 0x50, CMD_SELFCAL = 0xF0, CMD_SYNC = 0xFC, CMD_RESET = 0xFE
+};
+
+// fCLKIN is 7.68 MHz, so SCLK must stay under 1.92 MHz.
+SPISettings adsSpi(1000000, MSBFIRST, SPI_MODE1);
+
+const float CODE_VREF = 4194304.0f;  // 2^22: code for an input equal to VREF at PGA 1
+
+enum ChanStatus : uint8_t { ST_NODATA, ST_OK, ST_OPEN, ST_SHORT, ST_ADCERR };
+const char *STATUS_TEXT[] = {"nodata", "ok", "open", "short", "adc_error"};
+
+struct Channel {
+  int32_t raw = 0;
+  float ohms = NAN;
+  float tempC = NAN;
+  ChanStatus status = ST_NODATA;
+  uint32_t updatedMs = 0;
+};
+Channel chans[8];
+
+bool adsReady = false;
+uint8_t convCh = 0;          // channel being converted now
+uint32_t convStartMs = 0;    // start of the current sample, for the DRDY timeout
+bool drdyArmed = false;      // DRDY has gone high since the last read, so a low means new data
+int64_t sampleSum = 0;       // oversampling accumulator for convCh
+uint16_t sampleCount = 0;
+uint32_t scanCount = 0;
+uint32_t scanStartUs = 0;    // when the current 8-channel scan started
+uint32_t lastAdsInitMs = 0;
+
+void adsSelect() { SPI.beginTransaction(adsSpi); digitalWrite(PIN_ADS_CS, LOW); delayMicroseconds(1); }
+void adsDeselect() { delayMicroseconds(1); digitalWrite(PIN_ADS_CS, HIGH); SPI.endTransaction(); }
+
+void adsCommand(uint8_t cmd) {
+  adsSelect();
+  SPI.transfer(cmd);
+  adsDeselect();
+}
+
+void adsWriteReg(uint8_t reg, uint8_t val) {
+  adsSelect();
+  SPI.transfer(CMD_WREG | reg);
+  SPI.transfer(0x00);  // one register
+  SPI.transfer(val);
+  adsDeselect();
+  delayMicroseconds(5);
+}
+
+uint8_t adsReadReg(uint8_t reg) {
+  adsSelect();
+  SPI.transfer(CMD_RREG | reg);
+  SPI.transfer(0x00);
+  delayMicroseconds(7);  // t6 = 50 clock periods
+  uint8_t v = SPI.transfer(0xFF);
+  adsDeselect();
+  return v;
+}
+
+bool adsWaitDrdy(uint32_t timeoutMs) {
+  uint32_t t0 = millis();
+  while (digitalRead(PIN_ADS_DRDY) == HIGH) {
+    if (millis() - t0 > timeoutMs) return false;
+    yield();
+  }
+  return true;
+}
+
+// Read the latest conversion. The ADC keeps converting the same channel.
+int32_t adsReadData() {
+  adsSelect();
+  SPI.transfer(CMD_RDATA);
+  delayMicroseconds(7);
+  uint32_t v = (uint32_t)SPI.transfer(0xFF) << 16;
+  v |= (uint32_t)SPI.transfer(0xFF) << 8;
+  v |= SPI.transfer(0xFF);
+  adsDeselect();
+  if (v & 0x800000) v |= 0xFF000000;  // sign extend 24 to 32 bits
+  return (int32_t)v;
+}
+
+// Start converting the next channel, then read the result of the one that just finished.
+// This is the multiplexer cycling sequence from the ADS1256 data sheet.
+int32_t adsSwitchAndRead(uint8_t nextCh) {
+  adsWriteReg(REG_MUX, (nextCh << 4) | 0x08);  // AINx vs AINCOM
+  adsCommand(CMD_SYNC);
+  delayMicroseconds(5);
+  adsCommand(CMD_WAKEUP);
+  delayMicroseconds(2);
+  return adsReadData();
+}
+
+bool adsInit() {
+  lastAdsInitMs = millis();
+  if (PIN_ADS_PDWN >= 0) {
+    pinMode(PIN_ADS_PDWN, OUTPUT);
+    digitalWrite(PIN_ADS_PDWN, LOW);
+    delay(2);
+    digitalWrite(PIN_ADS_PDWN, HIGH);
+    delay(30);
+  }
+  adsCommand(CMD_SDATAC);
+  delay(1);
+  adsCommand(CMD_RESET);
+  delay(5);
+  if (!adsWaitDrdy(500)) { Serial.println(F("ADS1256: no DRDY after reset")); return false; }
+  adsCommand(CMD_SDATAC);
+  delay(1);
+
+  uint8_t id = adsReadReg(REG_STATUS) >> 4;
+  if (id != 3) { Serial.printf("ADS1256: bad ID %u (expected 3)\n", id); return false; }
+
+  // Write all four registers in one burst with auto-calibration off. With auto-cal on,
+  // each write that changes the buffer, gain or rate starts a calibration, and the
+  // writes that follow during it can be lost (the data rate stayed at 30k SPS).
+  const uint8_t want[4] = {
+    0x02,       // STATUS: MSB first, auto-cal off, input buffer on
+    0x08,       // MUX: AIN0 vs AINCOM
+    0x00,       // ADCON: clock out off, sensor detect off, PGA 1
+    ADS_DRATE   // DRATE
+  };
+  bool regsOk = false;
+  for (uint8_t attempt = 0; attempt < 3 && !regsOk; attempt++) {
+    adsWaitDrdy(100);
+    adsSelect();
+    SPI.transfer(CMD_WREG | REG_STATUS);
+    SPI.transfer(3);  // four registers
+    for (uint8_t i = 0; i < 4; i++) SPI.transfer(want[i]);
+    adsDeselect();
+    delay(2);
+    uint8_t st = adsReadReg(REG_STATUS), mux = adsReadReg(REG_MUX);
+    uint8_t adcon = adsReadReg(REG_ADCON), dr = adsReadReg(REG_DRATE);
+    Serial.printf("ADS1256 regs: STATUS=0x%02X MUX=0x%02X ADCON=0x%02X DRATE=0x%02X\n", st, mux, adcon, dr);
+    regsOk = (st & 0x0E) == want[0] && mux == want[1] && (adcon & 0x7F) == want[2] && dr == want[3];
+    if (!regsOk) Serial.println(F("ADS1256: register readback mismatch, retrying"));
+  }
+  if (!regsOk) return false;
+
+  adsCommand(CMD_SELFCAL);  // offset and gain calibration at the new settings
+  delay(1);
+  if (!adsWaitDrdy(3000)) { Serial.println(F("ADS1256: self-cal timeout")); return false; }
+  Serial.printf("ADS1256 ready: DRATE 0x%02X, %u samples per channel\n", ADS_DRATE, OVERSAMPLE);
+
+  convCh = 0;
+  sampleSum = 0;
+  sampleCount = 0;
+  drdyArmed = false;
+  scanStartUs = micros();
+  adsCommand(CMD_SYNC);
+  delayMicroseconds(5);
+  adsCommand(CMD_WAKEUP);
+  convStartMs = millis();
+  return true;
+}
+
+void updateChannel(uint8_t ch, double code) {
+  Channel &c = chans[ch];
+  c.raw = (int32_t)lround(code);
+  c.updatedMs = millis();
+  float ratio = (float)(code / CODE_VREF);  // AIN / VREF
+  if (ratio > 0.985f) {            // colder than about -70 C: thermistor missing or open
+    c.status = ST_OPEN; c.ohms = NAN; c.tempC = NAN; return;
+  }
+  if (ratio < 0.004f) {            // under about 160 ohms: shorted
+    c.status = ST_SHORT; c.ohms = NAN; c.tempC = NAN; return;
+  }
+  float r = R_FIXED[ch] * ratio / (1.0f - ratio);
+  float t = 1.0f / (1.0f / 298.15f + logf(r / NTC_R25) / NTC_BETA) - 273.15f + TEMP_OFFSET_C[ch];
+  if (c.status == ST_OK && !isnan(c.tempC) && FILTER_ALPHA < 1.0f) {
+    t = c.tempC + FILTER_ALPHA * (t - c.tempC);
+  }
+  c.ohms = r;
+  c.tempC = t;
+  c.status = ST_OK;
+}
+
+void serviceAdc() {
+  if (!adsReady) {
+    if (millis() - lastAdsInitMs > 5000) {
+      adsReady = adsInit();
+    }
+    return;
+  }
+  uint32_t elapsed = millis() - convStartMs;
+  bool drdyLow = digitalRead(PIN_ADS_DRDY) == LOW;
+  // DRDY must go high after each read before a low counts as a new sample. Without
+  // this, a DRDY line stuck low would re-read the same stale result over and over.
+  if (!drdyLow) drdyArmed = true;
+  if (drdyLow && drdyArmed) {
+    drdyArmed = false;
+    if (sampleCount + 1 < OVERSAMPLE) {
+      // More samples to take on this channel: read and let the ADC keep going.
+      sampleSum += adsReadData();
+      sampleCount++;
+      convStartMs = millis();
+      return;
+    }
+    // Last sample: switch to the next channel and read this one's final sample.
+    uint8_t next = (convCh + 1) & 7;
+    sampleSum += adsSwitchAndRead(next);
+    sampleCount++;
+    updateChannel(convCh, (double)sampleSum / sampleCount);
+    sampleSum = 0;
+    sampleCount = 0;
+    if (convCh == 7) {
+      scanCount++;
+      // Time from the start of channel 0 to the end of channel 7, and the samples per
+      // second that works out to (8 channels x OVERSAMPLE samples in that time).
+      uint32_t nowUs = micros();
+      float scanS = (nowUs - scanStartUs) / 1e6f;
+      scanStartUs = nowUs;
+      float sps = scanS > 0 ? (8.0f * OVERSAMPLE) / scanS : 0;
+      Serial.printf("scan %lu  %.3f s  %.1f SPS:", (unsigned long)scanCount, scanS, sps);
+      for (uint8_t i = 0; i < 8; i++) {
+        if (chans[i].status == ST_OK) Serial.printf(" %.2f", chans[i].tempC);
+        else Serial.printf(" %s", STATUS_TEXT[chans[i].status]);
+      }
+      Serial.println();
+    }
+    convCh = next;
+    convStartMs = millis();
+  } else if (elapsed > 2000) {
+    if (drdyLow) Serial.println(F("ADS1256: DRDY stuck low. Check the DRDY wire to GPIO16. Reinitializing"));
+    else Serial.println(F("ADS1256: DRDY timeout, reinitializing"));
+    for (auto &c : chans) { c.status = ST_ADCERR; c.tempC = NAN; c.ohms = NAN; }
+    adsReady = adsInit();
+  }
+}
+
+// ---------------------------------------------------------------- display
+
+U8G2_SH1106_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE, PIN_I2C_SCL, PIN_I2C_SDA);
+uint32_t lastDisplayMs = 0;
+
+void drawCell(uint8_t ch, int x, int y) {
+  char buf[12];
+  const Channel &c = chans[ch];
+  if (c.status == ST_OK) snprintf(buf, sizeof(buf), "%u%7.3f", ch, c.tempC);
+  else if (c.status == ST_OPEN) snprintf(buf, sizeof(buf), "%u  OPEN", ch);
+  else if (c.status == ST_SHORT) snprintf(buf, sizeof(buf), "%u  SHRT", ch);
+  else if (c.status == ST_ADCERR) snprintf(buf, sizeof(buf), "%u   ERR", ch);
+  else snprintf(buf, sizeof(buf), "%u  ----", ch);
+  oled.drawStr(x, y, buf);
+}
+
+void updateDisplay() {
+  oled.clearBuffer();
+  oled.setFont(u8g2_font_7x13_tf);
+  for (uint8_t row = 0; row < 4; row++) {
+    int y = 13 + row * 16;
+    drawCell(row, 1, y);       // left column: channels 0-3
+    drawCell(row + 4, 66, y);  // right column: channels 4-7
+  }
+  oled.drawVLine(63, 0, 64);
+  // Small marker in the top right corner while WiFi is down
+  if (WiFi.status() != WL_CONNECTED && (millis() / 500) % 2) oled.drawBox(124, 0, 4, 4);
+  oled.sendBuffer();
+}
+
+void showMessage(const char *l1, const char *l2) {
+  oled.clearBuffer();
+  oled.setFont(u8g2_font_7x13_tf);
+  oled.drawStr(0, 20, l1);
+  oled.drawStr(0, 40, l2);
+  oled.sendBuffer();
+}
+
+// ---------------------------------------------------------------- WiFi
+
+ESP8266WebServer server(80);
+uint32_t lastWifiCheckMs = 0;
+uint32_t lastWifiBeginMs = 0;
+bool wasConnected = false;
+bool mdnsStarted = false;
+
+void wifiBegin() {
+  WiFi.disconnect();
+#if USE_STATIC_IP
+  WiFi.config(STATIC_IP, STATIC_GATEWAY, STATIC_SUBNET, STATIC_DNS);
+#endif
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  lastWifiBeginMs = millis();
+}
+
+void serviceWifi() {
+  if (millis() - lastWifiCheckMs < 1000) return;
+  lastWifiCheckMs = millis();
+  bool connected = WiFi.status() == WL_CONNECTED;
+  if (connected && !wasConnected) {
+    Serial.printf("WiFi connected: %s  RSSI %d dBm\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    if (!mdnsStarted && MDNS.begin(HOSTNAME)) {
+      MDNS.addService("http", "tcp", 80);
+      mdnsStarted = true;
+    }
+  } else if (!connected && wasConnected) {
+    Serial.println(F("WiFi lost, reconnecting"));
+  }
+  wasConnected = connected;
+  // The core retries on its own; start over if that hasn't worked within 30 s.
+  if (!connected && millis() - lastWifiBeginMs > 30000) {
+    Serial.println(F("WiFi: restarting connection"));
+    wifiBegin();
+  }
+}
+
+// ---------------------------------------------------------------- web
+
+// Chart.js is served by the device itself from chart_js.h, so the graph works without internet.
+const char INDEX_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Thermistors</title>
+<script src="/chart.umd.js"></script>
+<style>
+body{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:16px}
+h1{font-size:1.2em;margin:0 0 12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+.c{background:#222;border-radius:8px;padding:12px;border-left:4px solid #444}
+.n{color:#9ab;font-size:.9em}.t{font-size:2em;font-weight:600;margin-top:4px}
+.r{color:#777;font-size:.8em}.bad .t{color:#e66}
+.chart{background:#222;border-radius:8px;padding:10px;margin-top:12px;height:360px}
+#s{color:#777;font-size:.8em;margin-top:12px}
+</style></head><body>
+<h1>Thermistors</h1><div class="grid" id="g"></div>
+<div class="chart"><canvas id="chart"></canvas></div><div id="s"></div>
+<script>
+const COLORS=['#3b82f6','#22c55e','#f59e0b','#ef4444','#a855f7','#06b6d4','#ec4899','#eab308'];
+let chart=null,interval=5,lastAdd=0,maxPoints=600;
+function label(t){return new Date(t).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'});}
+function makeChart(names){
+ chart=new Chart(document.getElementById('chart'),{type:'line',
+  data:{labels:[],datasets:names.map((n,i)=>({label:i+': '+n,data:[],borderColor:COLORS[i],backgroundColor:COLORS[i],
+   borderWidth:2,pointRadius:0,tension:0.2,spanGaps:false}))},
+  options:{responsive:true,maintainAspectRatio:false,animation:false,interaction:{mode:'index',intersect:false},
+   plugins:{legend:{labels:{color:'#ddd'}},tooltip:{callbacks:{label:c=>c.dataset.label+': '+(c.parsed.y==null?'-':c.parsed.y.toFixed(2)+' °C')}}},
+   scales:{x:{ticks:{color:'#999',maxTicksLimit:8,maxRotation:0}},y:{ticks:{color:'#999'},title:{display:true,text:'°C',color:'#999'}}}}});
+}
+function addPoint(t,vals){
+ chart.data.labels.push(label(t));
+ vals.forEach((v,i)=>chart.data.datasets[i].data.push(v));
+ if(chart.data.labels.length>maxPoints){chart.data.labels.shift();chart.data.datasets.forEach(d=>d.data.shift());}
+}
+async function loadHistory(names){
+ makeChart(names);
+ try{
+  const h=await (await fetch('/api/history',{cache:'no-store'})).json();
+  interval=h.interval_s;maxPoints=h.max_points;
+  const n=h.ch[0].length,now=Date.now();
+  for(let k=0;k<n;k++)addPoint(now-(n-1-k)*interval*1000,h.ch.map(a=>a[k]));
+  chart.update();
+ }catch(e){}
+ lastAdd=Date.now();
+}
+async function tick(){
+ try{
+  const d=await (await fetch('/api/temps',{cache:'no-store'})).json();
+  document.getElementById('g').innerHTML=d.channels.map(c=>{
+   const ok=c.status==='ok';
+   return `<div class="c ${ok?'':'bad'}" style="border-left-color:${COLORS[c.ch]}"><div class="n">${c.ch}: ${c.name}</div>`+
+    `<div class="t">${ok?c.temp_c.toFixed(2)+' &deg;C':c.status.toUpperCase()}</div>`+
+    `<div class="r">${ok?(c.ohms/1000).toFixed(3)+' k&Omega;':'&nbsp;'} &middot; raw ${c.raw}</div></div>`;
+  }).join('');
+  document.getElementById('s').textContent=`scan ${d.scan} · uptime ${d.uptime_s} s · RSSI ${d.rssi} dBm`;
+  if(!chart&&typeof Chart!=='undefined')await loadHistory(d.channels.map(c=>c.name));
+  if(chart&&Date.now()-lastAdd>=interval*1000){
+   lastAdd=Date.now();
+   addPoint(lastAdd,d.channels.map(c=>c.status==='ok'?c.temp_c:null));
+   chart.update();
+  }
+ }catch(e){document.getElementById('s').textContent='connection lost';}
+}
+tick();setInterval(tick,1000);
+</script></body></html>)rawliteral";
+
+// ---------------------------------------------------------------- history
+
+int16_t history[HISTORY_POINTS][8];  // centi-degrees C, HIST_NONE = no reading
+const int16_t HIST_NONE = INT16_MIN;
+uint16_t histHead = 0;    // next slot to write
+uint16_t histCount = 0;
+uint32_t lastHistMs = 0;
+
+void serviceHistory() {
+  if (millis() - lastHistMs < HISTORY_INTERVAL_S * 1000UL) return;
+  lastHistMs = millis();
+  for (uint8_t i = 0; i < 8; i++) {
+    const Channel &c = chans[i];
+    bool fresh = c.status == ST_OK && millis() - c.updatedMs < 10000;
+    float v = c.tempC * 100.0f;
+    history[histHead][i] = (fresh && v > -32000 && v < 32000) ? (int16_t)lroundf(v) : HIST_NONE;
+  }
+  histHead = (histHead + 1) % HISTORY_POINTS;
+  if (histCount < HISTORY_POINTS) histCount++;
+}
+
+void addCommonHeaders() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Cache-Control", "no-store");
+}
+
+void handleRoot() {
+  addCommonHeaders();
+  server.send_P(200, "text/html", INDEX_HTML);
+}
+
+void handleTemps() {
+  String s;
+  s.reserve(1400);
+  s += F("{\"device\":\"");
+  s += HOSTNAME;
+  s += F("\",\"uptime_s\":");
+  s += millis() / 1000;
+  s += F(",\"oversample\":");
+  s += OVERSAMPLE;
+  s += F(",\"scan\":");
+  s += scanCount;
+  s += F(",\"rssi\":");
+  s += WiFi.RSSI();
+  s += F(",\"channels\":[");
+  uint32_t now = millis();
+  for (uint8_t i = 0; i < 8; i++) {
+    const Channel &c = chans[i];
+    bool ok = c.status == ST_OK;
+    if (i) s += ',';
+    s += F("{\"ch\":");      s += i;
+    s += F(",\"name\":\"");  s += CHANNEL_NAMES[i];
+    s += F("\",\"temp_c\":"); s += ok ? String(c.tempC, 3) : String("null");
+    s += F(",\"ohms\":");    s += ok ? String(c.ohms, 1) : String("null");
+    s += F(",\"raw\":");     s += c.raw;
+    s += F(",\"status\":\""); s += STATUS_TEXT[c.status];
+    s += F("\",\"age_ms\":"); s += c.updatedMs ? String(now - c.updatedMs) : String("null");
+    s += '}';
+  }
+  s += F("]}");
+  addCommonHeaders();
+  server.send(200, "application/json", s);
+}
+
+// History as {"interval_s":5,"max_points":600,"ch":[[oldest..newest] x 8]}, streamed in
+// pieces because the whole thing is too big to build in RAM at once.
+void handleHistory() {
+  addCommonHeaders();
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "application/json", "");
+  String s;
+  s.reserve(1100);
+  s += F("{\"interval_s\":");
+  s += HISTORY_INTERVAL_S;
+  s += F(",\"max_points\":");
+  s += HISTORY_POINTS;
+  s += F(",\"ch\":[");
+  uint16_t start = (histHead + HISTORY_POINTS - histCount) % HISTORY_POINTS;
+  for (uint8_t ch = 0; ch < 8; ch++) {
+    s += ch ? F(",[") : F("[");
+    for (uint16_t k = 0; k < histCount; k++) {
+      int16_t v = history[(start + k) % HISTORY_POINTS][ch];
+      if (k) s += ',';
+      if (v == HIST_NONE) s += F("null");
+      else s += String(v / 100.0f, 2);
+      if (s.length() > 1000) { server.sendContent(s); s = ""; }
+    }
+    s += ']';
+  }
+  s += F("]}");
+  server.sendContent(s);
+  server.sendContent("");  // end of chunked response
+}
+
+void handleChartJs() {
+  server.sendHeader("Cache-Control", "max-age=86400");
+  server.sendHeader("Content-Encoding", "gzip");
+  server.send_P(200, "application/javascript", (PGM_P)chart_js_gz, chart_js_gz_len);
+}
+
+void handleTemp() {
+  addCommonHeaders();
+  if (!server.hasArg("ch")) { server.send(400, "text/plain", "missing ch=0..7\n"); return; }
+  int ch = server.arg("ch").toInt();
+  if (ch < 0 || ch > 7) { server.send(400, "text/plain", "ch must be 0..7\n"); return; }
+  const Channel &c = chans[ch];
+  server.send(200, "text/plain", c.status == ST_OK ? String(c.tempC, 3) : String("nan"));
+}
+
+// ---------------------------------------------------------------- setup / loop
+
+void setup() {
+  Serial.begin(115200);
+  Serial.println();
+  Serial.println(F("Thermistor reader starting"));
+
+  pinMode(PIN_ADS_CS, OUTPUT);
+  digitalWrite(PIN_ADS_CS, HIGH);
+  pinMode(PIN_ADS_DRDY, INPUT);
+  SPI.begin();
+
+  oled.begin();
+  oled.setBusClock(400000);
+  oled.setDisplayRotation(U8G2_R2);
+  showMessage("Thermistors", "WiFi...");
+
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
+  WiFi.hostname(HOSTNAME);
+  WiFi.setAutoReconnect(true);
+  wifiBegin();
+
+  server.on("/", handleRoot);
+  server.on("/api/temps", handleTemps);
+  server.on("/api/temp", handleTemp);
+  server.on("/api/history", handleHistory);
+  server.on("/chart.umd.js", handleChartJs);
+  server.onNotFound([]() { server.send(404, "text/plain", "not found\n"); });
+  server.begin();
+
+  adsReady = adsInit();
+
+  // Show the IP address for a few seconds if WiFi comes up quickly
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 10000) delay(100);
+  if (WiFi.status() == WL_CONNECTED) {
+    showMessage(WiFi.localIP().toString().c_str(), HOSTNAME);
+    delay(3000);
+  }
+  convStartMs = millis();  // the conversion started in adsInit() is long done; DRDY is still valid
+  scanStartUs = micros();
+}
+
+void loop() {
+  serviceAdc();
+  serviceWifi();
+  serviceHistory();
+  server.handleClient();
+  if (mdnsStarted) MDNS.update();
+  if (millis() - lastDisplayMs >= 500) {
+    lastDisplayMs = millis();
+    updateDisplay();
+  }
+}

@@ -1,0 +1,11 @@
+*~
+*.bak
+.DS_Store
+build/
+
+# Local credentials
+secrets.h
+
+# Full-size photo originals (resized copies live in images/)
+/IMG_*.jpg
+/my_photo-*.jpg
