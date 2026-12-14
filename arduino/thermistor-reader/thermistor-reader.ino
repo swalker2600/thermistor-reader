@@ -41,7 +41,7 @@ const char *HOSTNAME = "thermistors";  // also http://thermistors.local
 
 // Static IP. Set USE_STATIC_IP to 0 for DHCP.
 #define USE_STATIC_IP 1
-IPAddress STATIC_IP(192, 168, 8, 50);
+IPAddress STATIC_IP(192, 168, 8, 51);
 IPAddress STATIC_GATEWAY(192, 168, 8, 1);
 IPAddress STATIC_SUBNET(255, 255, 255, 0);
 IPAddress STATIC_DNS(192, 168, 8, 1);
@@ -57,8 +57,12 @@ float TEMP_OFFSET_C[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // per-channel calibration o
 const uint16_t HISTORY_POINTS = 600;
 const uint16_t HISTORY_INTERVAL_S = 5;
 
-const char *CHANNEL_NAMES[8] = {"AIN0", "AIN1", "RMID", "HPIN",
-                                "CPOUT", "CPIN", "HPOUT", "HTANK"};
+// Same labels as the main controller (peliter-ai-v12).
+// T0 CT cold tower, T1 HT hot tank, T2 RM between radiators, T3 HI hot pump -> Peltier,
+// T4 CI cold pump -> Peltier, T5 CO Peltier -> tower top, T6 HO Peltier -> radiator 1,
+// T7 RO radiator 2 -> hot tank.
+const char *CHANNEL_NAMES[8] = {"T0 CT", "T1 HT", "T2 RM", "T3 HI",
+                                "T4 CI", "T5 CO", "T6 HO", "T7 RO"};
 
 // Smoothing: 1.0 = none, smaller = smoother but slower (new = old + a * (raw - old)).
 const float FILTER_ALPHA = 0.8f;
@@ -421,7 +425,7 @@ let chart=null,interval=5,lastAdd=0,maxPoints=600;
 function label(t){return new Date(t).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'});}
 function makeChart(names){
  chart=new Chart(document.getElementById('chart'),{type:'line',
-  data:{labels:[],datasets:names.map((n,i)=>({label:i+': '+n,data:[],borderColor:COLORS[i],backgroundColor:COLORS[i],
+  data:{labels:[],datasets:names.map((n,i)=>({label:n,data:[],borderColor:COLORS[i],backgroundColor:COLORS[i],
    borderWidth:2,pointRadius:0,tension:0.2,spanGaps:false}))},
   options:{responsive:true,maintainAspectRatio:false,animation:false,interaction:{mode:'index',intersect:false},
    plugins:{legend:{labels:{color:'#ddd'}},tooltip:{callbacks:{label:c=>c.dataset.label+': '+(c.parsed.y==null?'-':c.parsed.y.toFixed(2)+' °C')}}},
@@ -448,7 +452,7 @@ async function tick(){
   const d=await (await fetch('/api/temps',{cache:'no-store'})).json();
   document.getElementById('g').innerHTML=d.channels.map(c=>{
    const ok=c.status==='ok';
-   return `<div class="c ${ok?'':'bad'}" style="border-left-color:${COLORS[c.ch]}"><div class="n">${c.ch}: ${c.name}</div>`+
+   return `<div class="c ${ok?'':'bad'}" style="border-left-color:${COLORS[c.ch]}"><div class="n">${c.name}</div>`+
     `<div class="t">${ok?c.temp_c.toFixed(2)+' &deg;C':c.status.toUpperCase()}</div>`+
     `<div class="r">${ok?(c.ohms/1000).toFixed(3)+' k&Omega;':'&nbsp;'} &middot; raw ${c.raw}</div></div>`;
   }).join('');

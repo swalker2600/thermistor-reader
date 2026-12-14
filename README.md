@@ -2,6 +2,8 @@
 
 An 8-channel temperature monitor for 10 kΩ NTC thermistors. A Wemos D1 mini (ESP8266) reads them through a 24-bit ADS1256 ADC. It shows all eight on a 1.3" OLED and serves them over Wi-Fi as a web page and as JSON, so other devices on the network, such as a PID controller, can read them directly.
 
+Part of the [Vortex Cooler](https://github.com/swalker2600/vortex-cooler) project.
+
 ![license](https://img.shields.io/badge/license-GPLv3-blue)
 
 | | |
@@ -92,7 +94,7 @@ The sketch is in [`arduino/thermistor-reader`](arduino/thermistor-reader).
 1. Install the ESP8266 board package in the Arduino IDE.
 2. Install **U8g2** from the Library Manager.
 3. Copy `secrets.h.example` to `secrets.h` and fill in your Wi-Fi network.
-4. At the top of the sketch, set the static IP (or leave `USE_STATIC_IP` at 0 for DHCP), the thermistor B value, each 39 kΩ resistor's measured value, and any per-channel offsets.
+4. At the top of the sketch, check the static IP. The default is `192.168.8.51` (gateway and DNS `192.168.8.1`); set `USE_STATIC_IP` to 0 for DHCP. Also set the thermistor B value, each 39 kΩ resistor's measured value, and any per-channel offsets.
 5. Select **LOLIN(WEMOS) D1 R2 & mini** and upload.
 
 `ADS_DRATE` and `OVERSAMPLE` trade noise against scan time, and a table in the sketch lists good pairs. `FILTER_ALPHA` adds smoothing on top: 1.0 turns it off.
@@ -121,7 +123,7 @@ The device also answers at `http://thermistors.local` where mDNS works. Example 
 
 ```json
 {"device":"thermistors","uptime_s":312,"oversample":12,"scan":389,"rssi":-58,"channels":[
- {"ch":0,"name":"AIN0","temp_c":-12.347,"ohms":66669.8,"raw":2646294,"status":"ok","age_ms":412},
+ {"ch":0,"name":"T0 CT","temp_c":-12.347,"ohms":66669.8,"raw":2646294,"status":"ok","age_ms":412},
  ...]}
 ```
 
