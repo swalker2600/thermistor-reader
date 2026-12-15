@@ -20,7 +20,7 @@
 //
 // HTTP endpoints:
 //   /                web page, refreshes every second
-//   /api/temps       JSON, all channels
+//   /api/temps       JSON, all channels (slope_c_per_min: least-squares slope over the last 60 s)
 //   /api/temp?ch=N   plain text temperature of channel N (0-7) in C, "nan" if invalid
 //   /api/history     JSON, the last HISTORY_POINTS readings of every channel (for the graph)
 //   /chart.umd.js    Chart.js, served from flash (chart_js.h)
@@ -125,6 +125,60 @@ uint16_t sampleCount = 0;
 uint32_t scanCount = 0;
 uint32_t scanStartUs = 0;    // when the current 8-channel scan started
 uint32_t lastAdsInitMs = 0;
+
+// ---------------------------------------------------------------- slope
+
+// Rate of change of every channel, a least-squares line through the readings of the
+// last SLOPE_WINDOW_S seconds, in C per minute. Fed once per 8-channel scan (~1.6 s).
+const uint16_t SLOPE_WINDOW_S = 60;
+const uint8_t SLOPE_SLOTS = 64;           // > SLOPE_WINDOW_S / scan time
+uint32_t slopeMs[SLOPE_SLOTS];
+float slopeVal[SLOPE_SLOTS][8];          // NAN = no good reading in that scan
+uint8_t slopeHead = 0, slopeCount = 0;
+
+void slopeAddScan() {
+  slopeMs[slopeHead] = millis();
+  for (uint8_t i = 0; i < 8; i++) slopeVal[slopeHead][i] = chans[i].status == ST_OK ? chans[i].tempC : NAN;
+  slopeHead = (slopeHead + 1) % SLOPE_SLOTS;
+  if (slopeCount < SLOPE_SLOTS) slopeCount++;
+}
+
+// C per minute, NAN until there are at least 20 s of good readings in the window.
+float slopePerMin(uint8_t ch) {
+  const uint32_t now = millis();
+  float sx = 0, sy = 0;
+  uint8_t n = 0;
+  uint32_t first = 0, last = 0;
+  float yRef = NAN;
+  // pass 1: means (x in s relative to now, y relative to the newest reading, for float precision)
+  for (uint8_t k = 0; k < slopeCount; k++) {
+    uint8_t j = (slopeHead + SLOPE_SLOTS - 1 - k) % SLOPE_SLOTS;  // newest first
+    uint32_t age = now - slopeMs[j];
+    if (age > SLOPE_WINDOW_S * 1000UL) break;
+    float v = slopeVal[j][ch];
+    if (isnan(v)) continue;
+    if (isnan(yRef)) { yRef = v; last = slopeMs[j]; }
+    first = slopeMs[j];
+    sx += -(float)age / 1000.0f;
+    sy += v - yRef;
+    n++;
+  }
+  if (n < 5 || last - first < 20000) return NAN;
+  const float mx = sx / n, my = sy / n;
+  // pass 2: centred sums
+  float sxx = 0, sxy = 0;
+  for (uint8_t k = 0; k < slopeCount; k++) {
+    uint8_t j = (slopeHead + SLOPE_SLOTS - 1 - k) % SLOPE_SLOTS;
+    uint32_t age = now - slopeMs[j];
+    if (age > SLOPE_WINDOW_S * 1000UL) break;
+    float v = slopeVal[j][ch];
+    if (isnan(v)) continue;
+    float dx = -(float)age / 1000.0f - mx, dy = (v - yRef) - my;
+    sxx += dx * dx;
+    sxy += dx * dy;
+  }
+  return sxx > 0 ? sxy / sxx * 60.0f : NAN;
+}
 
 void adsSelect() { SPI.beginTransaction(adsSpi); digitalWrite(PIN_ADS_CS, LOW); delayMicroseconds(1); }
 void adsDeselect() { delayMicroseconds(1); digitalWrite(PIN_ADS_CS, HIGH); SPI.endTransaction(); }
@@ -301,6 +355,7 @@ void serviceAdc() {
     sampleCount = 0;
     if (convCh == 7) {
       scanCount++;
+      slopeAddScan();
       // Time from the start of channel 0 to the end of channel 7, and the samples per
       // second that works out to (8 channels x OVERSAMPLE samples in that time).
       uint32_t nowUs = micros();
@@ -413,7 +468,7 @@ h1{font-size:1.2em;margin:0 0 12px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
 .c{background:#222;border-radius:8px;padding:12px;border-left:4px solid #444}
 .n{color:#9ab;font-size:.9em}.t{font-size:2em;font-weight:600;margin-top:4px}
-.r{color:#777;font-size:.8em}.bad .t{color:#e66}
+.r{color:#777;font-size:.8em}.sl{color:#cbd5e1;font-size:.95em;margin-top:2px}.bad .t{color:#e66}
 .chart{background:#222;border-radius:8px;padding:10px;margin-top:12px;height:360px}
 #s{color:#777;font-size:.8em;margin-top:12px}
 </style></head><body>
@@ -422,6 +477,8 @@ h1{font-size:1.2em;margin:0 0 12px}
 <script>
 const COLORS=['#3b82f6','#22c55e','#f59e0b','#ef4444','#a855f7','#06b6d4','#ec4899','#eab308'];
 let chart=null,interval=5,lastAdd=0,maxPoints=600;
+// rate of change over the last 60 s, shown on the cold tower (T0) and hot tank (T1) cards
+function fmtSlope(v){return (v>0?'+':v<0?'\u2212':'')+Math.abs(v).toFixed(3)+' &deg;C/min';}
 function label(t){return new Date(t).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'});}
 function makeChart(names){
  chart=new Chart(document.getElementById('chart'),{type:'line',
@@ -454,6 +511,7 @@ async function tick(){
    const ok=c.status==='ok';
    return `<div class="c ${ok?'':'bad'}" style="border-left-color:${COLORS[c.ch]}"><div class="n">${c.name}</div>`+
     `<div class="t">${ok?c.temp_c.toFixed(2)+' &deg;C':c.status.toUpperCase()}</div>`+
+    (c.ch<2?`<div class="sl">${ok&&c.slope_c_per_min!=null?fmtSlope(c.slope_c_per_min):'slope --'}</div>`:'')+
     `<div class="r">${ok?(c.ohms/1000).toFixed(3)+' k&Omega;':'&nbsp;'} &middot; raw ${c.raw}</div></div>`;
   }).join('');
   document.getElementById('s').textContent=`scan ${d.scan} · uptime ${d.uptime_s} s · RSSI ${d.rssi} dBm`;
@@ -501,7 +559,7 @@ void handleRoot() {
 
 void handleTemps() {
   String s;
-  s.reserve(1400);
+  s.reserve(1700);
   s += F("{\"device\":\"");
   s += HOSTNAME;
   s += F("\",\"uptime_s\":");
@@ -525,6 +583,8 @@ void handleTemps() {
     s += F(",\"raw\":");     s += c.raw;
     s += F(",\"status\":\""); s += STATUS_TEXT[c.status];
     s += F("\",\"age_ms\":"); s += c.updatedMs ? String(now - c.updatedMs) : String("null");
+    float sl = ok ? slopePerMin(i) : NAN;
+    s += F(",\"slope_c_per_min\":"); s += isnan(sl) ? String("null") : String(sl, 4);
     s += '}';
   }
   s += F("]}");
