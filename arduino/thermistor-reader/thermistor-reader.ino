@@ -59,10 +59,10 @@ const uint16_t HISTORY_POINTS = 600;
 const uint16_t HISTORY_INTERVAL_S = 5;
 
 // Same labels as the main controller (peliter-ai-v12).
-// T0 CT cold tower, T1 HT hot tank, T2 RM between radiators, T3 HI hot pump -> Peltier,
+// T0 CT cold tower, T1 AM ambient (room air), T2 RM between radiators, T3 HI hot pump -> Peltier,
 // T4 CI cold pump -> Peltier, T5 CO Peltier -> tower top, T6 HO Peltier -> radiator 1,
 // T7 RO radiator 2 -> hot tank.
-const char *CHANNEL_NAMES[8] = { "T0 CT", "T1 HT", "T2 RM", "T3 HI", "T4 CI", "T5 CO", "T6 HO", "T7 RO" };
+const char *CHANNEL_NAMES[8] = { "T0 CT", "T1 AM", "T2 RM", "T3 HI", "T4 CI", "T5 CO", "T6 HO", "T7 RO" };
 
 // Smoothing: 1.0 = none, smaller = smoother but slower (new = old + a * (raw - old)).
 const float FILTER_ALPHA = 0.8f;
