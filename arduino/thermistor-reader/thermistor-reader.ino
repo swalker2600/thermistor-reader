@@ -174,6 +174,7 @@ uint32_t adcRestarts = 0;      // DRDY timeouts since boot
 uint32_t lastAdcRestartMs = 0; // millis() of the last one, 0 = none
 uint32_t loopGapMs = 0;        // time between the last two loop() passes
 uint32_t maxLoopGapMs = 0;     // longest since boot
+uint32_t heapMin = UINT32_MAX; // lowest free heap seen by loop() since boot
 
 // ---------------------------------------------------------------- slope
 
@@ -646,7 +647,7 @@ async function tick(){
     (c.ch<2?`<div class="sl">${ok&&c.slope_c_per_min!=null?fmtSlope(c.slope_c_per_min):'slope --'}</div>`:'')+
     `<div class="r">${ok?(c.ohms/1000).toFixed(3)+' k&Omega;':'&nbsp;'} &middot; raw ${c.raw}</div></div>`;
   }).join('');
-  document.getElementById('s').textContent=`scan ${d.scan} · uptime ${d.uptime_s} s · RSSI ${d.rssi} dBm · ${d.adc_restarts} ADC restarts`;
+  document.getElementById('s').textContent=`scan ${d.scan} · uptime ${d.uptime_s} s · RSSI ${d.rssi} dBm · ${d.adc_restarts} ADC restarts · RAM free ${(d.heap_free/1024).toFixed(1)} KB (min ${(d.heap_min/1024).toFixed(1)}, largest block ${(d.heap_largest/1024).toFixed(1)})`;
   if(!chart&&typeof Chart!=='undefined')await loadHistory(d.channels.map(c=>c.name));
   if(chart&&Date.now()-lastAdd>=interval*1000){
    lastAdd=Date.now();
@@ -710,6 +711,12 @@ void handleTemps() {
     s += lastAdcRestartMs ? String( lastAdcRestartMs / 1000 ) : String( "null" );
     s += F( ",\"max_loop_ms\":" );
     s += maxLoopGapMs;
+    s += F( ",\"heap_free\":" );
+    s += ESP.getFreeHeap();
+    s += F( ",\"heap_min\":" );
+    s += heapMin;
+    s += F( ",\"heap_largest\":" );
+    s += ESP.getMaxFreeBlockSize();
     s += F( ",\"channels\":[" );
     uint32_t now = millis();
     for( uint8_t i = 0; i < 8; i++ ) {
@@ -893,6 +900,9 @@ void loop() {
     lastLoopMs = now;
     if( loopGapMs > maxLoopGapMs )
         maxLoopGapMs = loopGapMs;
+    const uint32_t heapNow = ESP.getFreeHeap();
+    if( heapNow < heapMin )
+        heapMin = heapNow;
 
     serviceAdc();
     timed( "WiFi check", serviceWifi );
