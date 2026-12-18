@@ -142,7 +142,7 @@ uint32_t lastAdsInitMs = 0;
 // logf() prints a line to Serial and keeps it in a ring buffer served at /log,
 // so ADC restarts and Wi-Fi drops can be read over the network. Each line starts
 // with the uptime in seconds.
-char logBuf[6144];
+char logBuf[3072]; // small: the ESP8266 has only ~25 KB of heap left
 size_t logHead = 0;
 bool logWrapped = false;
 
@@ -840,6 +840,11 @@ void setup() {
     Serial.begin( 115200 );
     Serial.println();
     logf( "Thermistor reader starting, reset reason: %s", ESP.getResetReason().c_str() );
+    // After a crash, log where it happened. Decode epc1 with addr2line against
+    // the .elf of the same build.
+    const rst_info *ri = ESP.getResetInfoPtr();
+    if( ri && ( ri->reason == REASON_EXCEPTION_RST || ri->reason == REASON_SOFT_WDT_RST || ri->reason == REASON_WDT_RST ) )
+        logf( "crash info: %s", ESP.getResetInfo().c_str() );
 
     pinMode( PIN_ADS_CS, OUTPUT );
     digitalWrite( PIN_ADS_CS, HIGH );
