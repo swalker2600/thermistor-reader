@@ -26,6 +26,7 @@
 //   /chart.umd.js    Chart.js, served from flash (chart_js.h)
 
 #include "chart_js.h" // gzipped Chart.js, served at /chart.umd.js
+#include "health.h"
 #include "secrets.h"
 #include <ESP8266WebServer.h>
 #include <ESP8266WiFi.h>
@@ -717,6 +718,8 @@ void handleTemps() {
     s += heapMin;
     s += F( ",\"heap_largest\":" );
     s += ESP.getMaxFreeBlockSize();
+    s += F( ",\"health\":" );
+    s += healthJson();
     s += F( ",\"channels\":[" );
     uint32_t now = millis();
     for( uint8_t i = 0; i < 8; i++ ) {
