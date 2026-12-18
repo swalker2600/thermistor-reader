@@ -81,6 +81,7 @@ const float FILTER_ALPHA = 0.8f;
 // while WiFi is busy; it then just averages over a slightly longer window.
 const uint8_t ADS_DRATE = 0x72;
 const uint16_t OVERSAMPLE = 12;
+const uint16_t ADS_SPS = 60; // the rate ADS_DRATE selects; keep the two in step
 
 // ---------------------------------------------------------------- pins
 
@@ -126,10 +127,11 @@ struct Channel {
 Channel chans[8];
 
 bool adsReady = false;
-uint8_t convCh = 0;       // channel being converted now
-uint32_t convStartMs = 0; // start of the current sample, for the DRDY timeout
-bool drdyArmed = false;   // DRDY has gone high since the last read, so a low means new data
-int64_t sampleSum = 0;    // oversampling accumulator for convCh
+uint8_t convCh = 0;        // channel being converted now
+uint32_t convStartMs = 0;  // start of the current sample, for the DRDY timeout
+bool drdyArmed = false;    // DRDY has gone high since the last read, so a low means new data
+uint16_t unarmedReads = 0; // samples in a row taken without seeing DRDY go high
+int64_t sampleSum = 0;     // oversampling accumulator for convCh
 uint16_t sampleCount = 0;
 uint32_t scanCount = 0;
 uint32_t scanStartUs = 0; // when the current 8-channel scan started
@@ -419,11 +421,36 @@ void serviceAdc() {
     }
     uint32_t elapsed = millis() - convStartMs;
     bool drdyLow = digitalRead( PIN_ADS_DRDY ) == LOW;
-    // DRDY must go high after each read before a low counts as a new sample. Without
-    // this, a DRDY line stuck low would re-read the same stale result over and over.
+    // DRDY goes high after each read and low when the next sample is ready, so
+    // normally a low only counts after a high has been seen (drdyArmed). But when
+    // a loop() pass takes longer than one conversion (16.7 ms at 60 SPS: a display
+    // update or a web request), the next sample is ready before we look again and
+    // DRDY is only high for a moment, which polling can't catch. That used to look
+    // like DRDY stuck low and restarted the ADC (2026-12-18 log: "DRDY stuck low,
+    // loop gap 19 ms"). So a low also counts once two conversion periods have
+    // passed since the last read. A line that really is stuck low is caught by
+    // counting samples taken that way in a row.
+    const uint32_t UNARMED_OK_MS = 2000 / ADS_SPS + 1;
+    const uint16_t UNARMED_LIMIT = 50;
     if( !drdyLow )
         drdyArmed = true;
-    if( drdyLow && drdyArmed ) {
+    if( drdyLow && ( drdyArmed || elapsed >= UNARMED_OK_MS ) ) {
+        if( drdyArmed ) {
+            unarmedReads = 0;
+        } else if( ++unarmedReads >= UNARMED_LIMIT ) {
+            adcRestarts++;
+            lastAdcRestartMs = millis();
+            logf( "ADC restart #%lu: DRDY low for %u samples in a row without going high. Check the DRDY wire to GPIO16", (unsigned long)adcRestarts,
+                  unarmedReads );
+            unarmedReads = 0;
+            for( auto &c : chans ) {
+                c.status = ST_ADCERR;
+                c.tempC = NAN;
+                c.ohms = NAN;
+            }
+            adsReady = adsInit();
+            return;
+        }
         drdyArmed = false;
         if( sampleCount + 1 < OVERSAMPLE ) {
             // More samples to take on this channel: read and let the ADC keep going.
