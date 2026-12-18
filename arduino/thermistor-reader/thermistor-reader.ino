@@ -523,12 +523,22 @@ bool ahtMeasuring = false;
 uint32_t ahtLastMs = 0;
 uint32_t ahtStartMs = 0;
 
+uint8_t ahtLastErr = 0; // Wire.endTransmission() result of the last failed write
+
 bool ahtWrite3( uint8_t a, uint8_t b, uint8_t c ) {
     Wire.beginTransmission( AHT_ADDR );
     Wire.write( a );
     Wire.write( b );
     Wire.write( c );
-    return Wire.endTransmission() == 0;
+    ahtLastErr = Wire.endTransmission();
+    return ahtLastErr == 0;
+}
+
+// Status byte, or -1. Bit 3 set = calibrated, bit 7 set = busy.
+int ahtStatus() {
+    if( Wire.requestFrom( AHT_ADDR, (uint8_t)1 ) != 1 )
+        return -1;
+    return Wire.read();
 }
 
 void serviceAht() {
@@ -538,8 +548,21 @@ void serviceAht() {
             return;
         ahtLastMs = now;
         bool ok = true;
-        if( !ahtOk ) // calibrate / initialise
-            ok = ahtWrite3( 0xE1, 0x08, 0x00 );
+        const char *step = "measure";
+        if( !ahtOk ) {
+            // Initialise only if it isn't calibrated yet. AHT10s take 0xE1;
+            // AHT20s (and some parts sold as AHT10) want 0xBE and NACK 0xE1.
+            const int st = ahtStatus();
+            if( st < 0 ) {
+                ok = false;
+                step = "status read";
+            } else if( !( st & 0x08 ) ) {
+                ok = ahtWrite3( 0xE1, 0x08, 0x00 ) || ahtWrite3( 0xBE, 0x08, 0x00 );
+                step = "init";
+                if( ok )
+                    delay( 10 );
+            }
+        }
         if( ok )
             ok = ahtWrite3( 0xAC, 0x33, 0x00 ); // start a measurement
         if( ok ) {
@@ -548,7 +571,7 @@ void serviceAht() {
         } else {
             static bool loggedMissing = false;
             if( ahtOk || !loggedMissing )
-                logf( "AHT10 not answering at 0x38" );
+                logf( "AHT10 at 0x38: %s failed (I2C error %u)", step, ahtLastErr );
             loggedMissing = true;
             ahtOk = false;
             boxTempC = boxRh = NAN;
