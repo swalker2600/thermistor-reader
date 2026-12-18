@@ -12,9 +12,8 @@
 //   ADS1256 CS    -> GPIO15      SH1106 GND -> GND
 //   ADS1256 DRDY  -> GPIO16
 //   ADS1256 PDWN  -> 3V3 (or GPIO2, see PIN_ADS_PDWN)
-//   AHT10 SDA     -> GPIO0 (D3)  AHT10 SCL -> GPIO2 (D4), VCC 3V3, optional
-//   (enclosure temperature and humidity; on its own pins because the AHT10
-//   is known to upset other devices on a shared I2C bus)
+//   AHT10 (optional, enclosure temperature and humidity) on the OLED's I2C
+//   bus: SDA -> GPIO4, SCL -> GPIO5, VCC 3V3. Address 0x38, the OLED is 0x3C.
 //   ADS1256 5V    -> VBUS (5 V)
 //   ADS1256 GND   -> GND
 //
@@ -94,8 +93,6 @@ const uint8_t PIN_ADS_DRDY = 16;
 const int PIN_ADS_PDWN = -1; // set to 2 if PDWN is wired to GPIO2 instead of 3V3
 const uint8_t PIN_I2C_SDA = 4;
 const uint8_t PIN_I2C_SCL = 5;
-const uint8_t PIN_AHT_SDA = 0; // D3, has a pull-up on the D1 mini, high at boot as GPIO0 must be
-const uint8_t PIN_AHT_SCL = 2; // D4, likewise for GPIO2
 // SCLK GPIO14, MISO GPIO12, MOSI GPIO13 are the fixed hardware SPI pins.
 
 // ---------------------------------------------------------------- ADS1256
@@ -514,10 +511,9 @@ void serviceAdc() {
 // ---------------------------------------------------------------- enclosure sensor
 //
 // Optional AHT10 inside the case, for the "is it overheating with the lid on?"
-// question. The ESP8266's Wire is bit-banged, so the AHT10 gets its own pins by
-// pointing Wire at them for each transaction and back at the OLED's pins after.
-// A reading every AHT_PERIOD_MS: start a measurement, read it 100 ms later.
-// Missing sensor: boxTempC stays NAN and it's retried every 30 s.
+// question. It shares the OLED's I2C bus. A reading every AHT_PERIOD_MS: start
+// a measurement, read it 100 ms later. Missing sensor: boxTempC stays NAN and
+// it's retried every 30 s.
 const uint8_t AHT_ADDR = 0x38;
 const uint32_t AHT_PERIOD_MS = 5000;
 float boxTempC = NAN;
@@ -526,16 +522,6 @@ bool ahtOk = false;
 bool ahtMeasuring = false;
 uint32_t ahtLastMs = 0;
 uint32_t ahtStartMs = 0;
-
-void ahtBus( bool on ) {
-    if( on ) {
-        Wire.begin( PIN_AHT_SDA, PIN_AHT_SCL );
-        Wire.setClock( 100000 );
-    } else {
-        Wire.begin( PIN_I2C_SDA, PIN_I2C_SCL );
-        Wire.setClock( 400000 );
-    }
-}
 
 bool ahtWrite3( uint8_t a, uint8_t b, uint8_t c ) {
     Wire.beginTransmission( AHT_ADDR );
@@ -551,46 +537,19 @@ void serviceAht() {
         if( now - ahtLastMs < ( ahtOk ? AHT_PERIOD_MS : 30000UL ) && ahtLastMs != 0 )
             return;
         ahtLastMs = now;
-        ahtBus( true );
         bool ok = true;
         if( !ahtOk ) // calibrate / initialise
             ok = ahtWrite3( 0xE1, 0x08, 0x00 );
         if( ok )
             ok = ahtWrite3( 0xAC, 0x33, 0x00 ); // start a measurement
-        ahtBus( false );
         if( ok ) {
             ahtMeasuring = true;
             ahtStartMs = now;
         } else {
-            static bool scanned = false;
-            if( !scanned ) { // once per boot: what's on the AHT10 pins?
-                scanned = true;
-                pinMode( PIN_AHT_SDA, INPUT );
-                pinMode( PIN_AHT_SCL, INPUT );
-                const int sda = digitalRead( PIN_AHT_SDA ), scl = digitalRead( PIN_AHT_SCL );
-                // try both ways round, at 100 kHz and 20 kHz, in case the wires are crossed
-                String found;
-                const uint8_t pins[2][2] = { { PIN_AHT_SDA, PIN_AHT_SCL }, { PIN_AHT_SCL, PIN_AHT_SDA } };
-                for( int w = 0; w < 2; w++ ) {
-                    for( uint32_t hz : { 100000UL, 20000UL } ) {
-                        Wire.begin( pins[w][0], pins[w][1] );
-                        Wire.setClock( hz );
-                        for( uint8_t a = 0x08; a < 0x78; a++ ) {
-                            Wire.beginTransmission( a );
-                            if( Wire.endTransmission() == 0 ) {
-                                char t[48];
-                                snprintf( t, sizeof( t ), " 0x%02X (SDA GPIO%u, %lu kHz)", a, pins[w][0], (unsigned long)( hz / 1000 ) );
-                                found += t;
-                            }
-                        }
-                    }
-                }
-                ahtBus( false );
-                logf( "AHT10 not found. GPIO%u (SDA) idles %s, GPIO%u (SCL) idles %s. Devices answering:%s", PIN_AHT_SDA, sda ? "high" : "LOW", PIN_AHT_SCL,
-                      scl ? "high" : "LOW", found.length() ? found.c_str() : " none" );
-            }
-            if( ahtOk )
-                logf( "AHT10 not answering" );
+            static bool loggedMissing = false;
+            if( ahtOk || !loggedMissing )
+                logf( "AHT10 not answering at 0x38" );
+            loggedMissing = true;
             ahtOk = false;
             boxTempC = boxRh = NAN;
         }
@@ -600,11 +559,9 @@ void serviceAht() {
         return;
     ahtMeasuring = false;
     uint8_t b[6] = {};
-    ahtBus( true );
     const bool got = Wire.requestFrom( AHT_ADDR, (uint8_t)6 ) == 6;
     for( int i = 0; got && i < 6; i++ )
         b[i] = Wire.read();
-    ahtBus( false );
     if( !got || ( b[0] & 0x80 ) ) { // no answer, or still busy
         if( ahtOk )
             logf( "AHT10 read failed" );
