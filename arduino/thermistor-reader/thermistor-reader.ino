@@ -565,20 +565,29 @@ void serviceAht() {
             static bool scanned = false;
             if( !scanned ) { // once per boot: what's on the AHT10 pins?
                 scanned = true;
-                ahtBus( true );
+                pinMode( PIN_AHT_SDA, INPUT );
+                pinMode( PIN_AHT_SCL, INPUT );
                 const int sda = digitalRead( PIN_AHT_SDA ), scl = digitalRead( PIN_AHT_SCL );
+                // try both ways round, at 100 kHz and 20 kHz, in case the wires are crossed
                 String found;
-                for( uint8_t a = 0x08; a < 0x78; a++ ) {
-                    Wire.beginTransmission( a );
-                    if( Wire.endTransmission() == 0 ) {
-                        char t[6];
-                        snprintf( t, sizeof( t ), " 0x%02X", a );
-                        found += t;
+                const uint8_t pins[2][2] = { { PIN_AHT_SDA, PIN_AHT_SCL }, { PIN_AHT_SCL, PIN_AHT_SDA } };
+                for( int w = 0; w < 2; w++ ) {
+                    for( uint32_t hz : { 100000UL, 20000UL } ) {
+                        Wire.begin( pins[w][0], pins[w][1] );
+                        Wire.setClock( hz );
+                        for( uint8_t a = 0x08; a < 0x78; a++ ) {
+                            Wire.beginTransmission( a );
+                            if( Wire.endTransmission() == 0 ) {
+                                char t[48];
+                                snprintf( t, sizeof( t ), " 0x%02X (SDA GPIO%u, %lu kHz)", a, pins[w][0], (unsigned long)( hz / 1000 ) );
+                                found += t;
+                            }
+                        }
                     }
                 }
                 ahtBus( false );
-                logf( "AHT10 not found. GPIO%u (SDA) idles %s, GPIO%u (SCL) idles %s (both should be high). Devices on those pins:%s", PIN_AHT_SDA,
-                      sda ? "high" : "LOW", PIN_AHT_SCL, scl ? "high" : "LOW", found.length() ? found.c_str() : " none" );
+                logf( "AHT10 not found. GPIO%u (SDA) idles %s, GPIO%u (SCL) idles %s. Devices answering:%s", PIN_AHT_SDA, sda ? "high" : "LOW", PIN_AHT_SCL,
+                      scl ? "high" : "LOW", found.length() ? found.c_str() : " none" );
             }
             if( ahtOk )
                 logf( "AHT10 not answering" );
