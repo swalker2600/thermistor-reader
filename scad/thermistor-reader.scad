@@ -14,7 +14,7 @@ include <HDHingeBox/HDHingeBox.scad>
 
 // inplace         = false;  // true = show assembled, false = laid out for printing
 // showtop         = true;
-showBase        = false;
+// showBase        = true;
 // showBasePlate   = false;
 // showButtons     = true;
 
@@ -71,11 +71,11 @@ cutouts = [
 
 	// generic shapes
 	[disable,"base",sFront,0,0,0,"cylinder",[10,4]],           // [diameter, halo]
-	[disable,"base",sBottom,0,0,0,"cube",[50,50,1,0]],         // [w, d, h, halo]
+	[enable,"top",sLeft,20,0,0,"cube",[12,8,30,0]],         // [w, d, h, halo]
 	[disable,"top", sTop,  0,0,0,"window",[40,20,2]],          // [w, d, corner radius]
 	[enable,"base", sBack,  0,0,0,"holes",[10,50,0,0]],       // [hole size, x spacing, y spacing, z shift]
 	[disable,"top", sTop,  0,0,0,"holes",[4.5,fanHoleSpacing(80),fanHoleSpacing(80)]],  // 80mm fan
-	[disable,"top", sTop,  0,0,0,"slots",[3,30,5,true]],       // [width, length, count, vertical]
+	[enable,"top", sTop,  0,-14,0,"slots",[2,20,12,true]],       // [width, length, count, vertical]
 	[disable,"base",sFront,0,0,0,"knockout",[20,12,10,0,6,2.8]], // [w, d, halo, spin, extra hole spacing, hole size]
 	[disable,"base",sFront,0,0,0,"halo",[20,20]],              // [w, d] thin the wall only
 	[disable,"base",sFront,0,0,0,"write",["LABEL",5,true]],    // [text, size, flip]
@@ -100,3 +100,4 @@ addons = [
 ];
 
 hdbox();
+//
